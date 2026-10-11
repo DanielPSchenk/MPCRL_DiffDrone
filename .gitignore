@@ -63,3 +63,4 @@ checkpoints/
 *.pth
 *.ckpt
 
+output
