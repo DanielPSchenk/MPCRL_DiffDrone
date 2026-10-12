@@ -17,10 +17,11 @@ Use zero-length arrays for an absent obstacle class.
 
 from __future__ import annotations
 
-from typing import NamedTuple
+from typing import Mapping, NamedTuple
 
 import jax
 import jax.numpy as jnp
+from jax import random
 
 Array = jax.Array
 
@@ -42,6 +43,31 @@ class LimitPlanes(NamedTuple):
     offset: Array  # (Np,), relative to the normalized normal
 
 
+Scene = Mapping[str, object]
+
+
+def _scene_objects(scene: Scene, dtype):
+    """Resolve optional scene entries to correctly shaped empty pytrees."""
+    cylinders = scene.get(
+        "cylinders",
+        Cylinders(
+            jnp.empty((0, 3), dtype=dtype),
+            jnp.empty((0, 4), dtype=dtype),
+            jnp.empty((0,), dtype=dtype),
+            jnp.empty((0,), dtype=dtype),
+        ),
+    )
+    spheres = scene.get(
+        "spheres",
+        Spheres(jnp.empty((0, 3), dtype=dtype), jnp.empty((0,), dtype=dtype)),
+    )
+    limit_planes = scene.get(
+        "limit_planes",
+        LimitPlanes(jnp.empty((0, 3), dtype=dtype), jnp.empty((0,), dtype=dtype)),
+    )
+    return cylinders, spheres, limit_planes
+
+
 def _normalize(x: Array, eps: float) -> Array:
     return x / jnp.maximum(jnp.linalg.norm(x, axis=-1, keepdims=True), eps)
 
@@ -60,6 +86,111 @@ def _quat_rotate(q: Array, v: Array) -> Array:
 
 def _quat_inverse_rotate(q: Array, v: Array) -> Array:
     return _quat_rotate(jnp.concatenate((q[..., :1], -q[..., 1:]), axis=-1), v)
+
+
+def _quat_to_matrix(q: Array) -> Array:
+    """Convert scalar-first unit quaternions to rotation matrices."""
+    w, x, y, z = jnp.moveaxis(q, -1, 0)
+    return jnp.stack(
+        (
+            1 - 2 * (y * y + z * z), 2 * (x * y - w * z), 2 * (x * z + w * y),
+            2 * (x * y + w * z), 1 - 2 * (x * x + z * z), 2 * (y * z - w * x),
+            2 * (x * z - w * y), 2 * (y * z + w * x), 1 - 2 * (x * x + y * y),
+        ),
+        axis=-1,
+    ).reshape(q.shape[:-1] + (3, 3))
+
+
+def random_spheres(
+    key: Array,
+    n: int,
+    lower: Array,
+    upper: Array,
+    max_volume_fraction: float,
+    *,
+    min_relative_radius: float = 0.5,
+) -> Spheres:
+    """Sample ``n`` spheres contained in an axis-aligned box.
+
+    Radii start as uniform relative weights in ``[min_relative_radius, 1]``
+    and are scaled together.  Their summed volume is at most
+    ``max_volume_fraction * prod(upper-lower)``.  Intersections are ignored.
+
+    ``n`` must be a positive static integer when this function is jitted.
+    ``0 < max_volume_fraction <= 1`` and ``0 < min_relative_radius <= 1`` are
+    caller-side preconditions.
+    """
+    size_key, center_key = random.split(key)
+    box_size = upper - lower
+    weights = random.uniform(
+        size_key, (n,), minval=min_relative_radius, maxval=1.0, dtype=lower.dtype
+    )
+    target_volume = max_volume_fraction * jnp.prod(box_size)
+    volume_scale = jnp.cbrt(target_volume / ((4.0 / 3.0) * jnp.pi * jnp.sum(weights**3)))
+    fit_scale = jnp.min(0.5 * box_size) / jnp.max(weights)
+    scale = jnp.minimum(volume_scale, fit_scale)
+    radius = scale * weights
+    u = random.uniform(center_key, (n, 3), dtype=lower.dtype)
+    center = lower + radius[:, None] + u * (box_size - 2.0 * radius[:, None])
+    return Spheres(center=center, radius=radius)
+
+
+def random_cylinders(
+    key: Array,
+    n: int,
+    lower: Array,
+    upper: Array,
+    max_volume_fraction: float,
+    *,
+    min_relative_radius: float = 0.5,
+    min_relative_half_length: float = 0.5,
+) -> Cylinders:
+    """Sample randomly oriented, capped cylinders contained in a box.
+
+    Radius and half-length weights are sampled independently, then all linear
+    dimensions are scaled by one common factor.  The summed cylinder volume is
+    at most ``max_volume_fraction * prod(upper-lower)``; intersections are not
+    subtracted.  Uniform normalized Gaussian quaternions give uniform rotations.
+
+    ``n`` must be a positive static integer when this function is jitted.
+    Fractions and relative lower bounds must be in ``(0, 1]``.
+    """
+    radius_key, length_key, quat_key, center_key = random.split(key, 4)
+    box_size = upper - lower
+    radius_weight = random.uniform(
+        radius_key, (n,), minval=min_relative_radius, maxval=1.0, dtype=lower.dtype
+    )
+    length_weight = random.uniform(
+        length_key,
+        (n,),
+        minval=min_relative_half_length,
+        maxval=1.0,
+        dtype=lower.dtype,
+    )
+    quaternion = _normalize_quaternion(random.normal(quat_key, (n, 4), dtype=lower.dtype), 1e-9)
+
+    target_volume = max_volume_fraction * jnp.prod(box_size)
+    # V = pi*r^2*(2*h), and r/h each scale linearly.
+    volume_scale = jnp.cbrt(
+        target_volume / (2.0 * jnp.pi * jnp.sum(radius_weight**2 * length_weight))
+    )
+
+    # World AABB half-extents of each rotated unit-scale cylinder bounding box.
+    local_extent = jnp.stack((radius_weight, radius_weight, length_weight), axis=-1)
+    world_extent_per_unit_scale = jnp.einsum(
+        "nij,nj->ni", jnp.abs(_quat_to_matrix(quaternion)), local_extent
+    )
+    fit_scale = jnp.min(
+        (0.5 * box_size[None, :]) / jnp.maximum(world_extent_per_unit_scale, 1e-9)
+    )
+    scale = jnp.minimum(volume_scale, fit_scale)
+    radius = scale * radius_weight
+    half_length = scale * length_weight
+    extent = scale * world_extent_per_unit_scale
+
+    u = random.uniform(center_key, (n, 3), dtype=lower.dtype)
+    center = lower + extent + u * (box_size - 2.0 * extent)
+    return Cylinders(center, quaternion, radius, half_length)
 
 
 def _cylinder_sdf_points(points: Array, cylinders: Cylinders, eps: float) -> Array:
@@ -90,16 +221,17 @@ def _plane_sdf_points(points: Array, planes: LimitPlanes, eps: float) -> Array:
 
 def scene_sdf(
     p: Array,
-    cylinders: Cylinders,
-    spheres: Spheres,
-    limit_planes: LimitPlanes,
+    scene: Scene,
     *,
     eps: float = 1e-9,
 ) -> Array:
-    """Return the scene signed clearance at each p, with shape ``(B,)``.
+    """Return signed clearance at each p for a scene dictionary, shape ``(B,)``.
 
-    The exact union uses a hard minimum and is only piecewise differentiable.
+    ``scene`` may contain ``cylinders``, ``spheres``, and ``limit_planes``.
+    Every key is optional.  The exact union uses a hard minimum and is only
+    piecewise differentiable.  An empty scene returns ``+inf``.
     """
+    cylinders, spheres, limit_planes = _scene_objects(scene, p.dtype)
     candidates = [jnp.full(p.shape[:-1] + (1,), jnp.inf, dtype=p.dtype)]
     candidates += [
         _cylinder_sdf_points(p, cylinders, eps),
@@ -181,9 +313,7 @@ def raycast(
     p: Array,
     q: Array,
     rangefinder_directions_body: Array,
-    cylinders: Cylinders,
-    spheres: Spheres,
-    limit_planes: LimitPlanes,
+    scene: Scene,
     *,
     max_dist: float = 1e3,
     eps: float = 1e-9,
@@ -191,8 +321,10 @@ def raycast(
     """Return first-hit distances with shape ``(B, R)``.
 
     ``p`` is ``(B,3)``, ``q`` is ``(B,4)``, and body-frame ray directions are
-    ``(R,3)``. Directions need not be normalized, but must be nonzero.
+    ``(R,3)``. ``scene`` may contain any subset of ``cylinders``, ``spheres``,
+    and ``limit_planes``. Directions need not be normalized, but must be nonzero.
     """
+    cylinders, spheres, limit_planes = _scene_objects(scene, p.dtype)
     q = _normalize_quaternion(q, eps)
     directions_body = _normalize(rangefinder_directions_body, eps)
     direction = _quat_rotate(q[:, None, :], directions_body[None, :, :])
